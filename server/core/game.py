@@ -90,6 +90,8 @@ class Game:
         """
         self.room = room
         self.map = map_def
+        self.dims = '3d' if str(room.settings.get('dims') or '2d') == '3d' else '2d'
+        self.layers = 2 if self.dims == '3d' else 1
         self.diff = DIFFS.get(room.settings['diff'], DIFFS['normal'])
         self.cols = int(map_def['cols'])
         self.rows = int(map_def['rows'])
@@ -109,7 +111,8 @@ class Game:
         self.started_at = time.time()
         self.elapsed = 0.0
         # 回放录制：服务端权威录制，客户端只负责播放
-        self.cell_w = 3 if (self.cols * self.rows - 1) >= 1296 else 2
+        # 3D 模式要把层号编进坐标（index = z*cols*rows + x*rows + y），需要 3 位
+        self.cell_w = 3 if (self.dims == '3d' or (self.cols * self.rows - 1) >= 1296) else 2
         self.rec_obstacles = [[o['x'], o['y']] for o in self.obstacles]
         self.rec_frames: list[dict] = []
         self.spawn()
@@ -141,11 +144,11 @@ class Game:
                 dx = 0
                 body = self._spawn_body(hx, lane, dx, dy)
                 if body is None:
-                    body = [{'x': max(0, hx - k), 'y': lane} for k in range(4)]
+                    body = [{'x': max(0, hx - k), 'y': lane, 'z': 0} for k in range(4)]
                     dx, dy = 1, 0
             self.snakes.append({
                 'pid': p['id'], 'name': p['name'], 'color': p['color'], 'alive': True,
-                'x': body[0]['x'], 'y': body[0]['y'], 'dir': {'x': dx, 'y': dy},
+                'x': body[0]['x'], 'y': body[0]['y'], 'z': 0, 'dir': {'x': dx, 'y': dy},
                 'queue': [], 'body': body,
                 'score': 0, 'kills': 0, 'grow': 0,
                 'speedT': 0, 'slowT': 0, 'shield': 0, 'ghost': 0, 'next_at': 0.0,
@@ -170,7 +173,7 @@ class Game:
         Returns:
             身体列表（头在前），不可用时为 None。
         """
-        cells = [{'x': x - dx * k, 'y': y - dy * k} for k in range(ln)]
+        cells = [{'x': x - dx * k, 'y': y - dy * k, 'z': 0} for k in range(ln)]
         for c in cells:
             if not (0 <= c['x'] < self.cols and 0 <= c['y'] < self.rows):
                 return None
@@ -178,70 +181,94 @@ class Game:
                 return None
         return cells
 
-    def occupied(self, x: int, y: int) -> bool:
-        """判断某格是否已被墙体/蛇身/食物/道具占用。
+    def occupied(self, x: int, y: int, z: int = 0) -> bool:
+        """判断某格（指定层）是否已被墙体/蛇身/食物/道具占用。
 
         Args:
             x: 列坐标。
             y: 行坐标。
+            z: 层号（3D 模式下墙体只存在于 0 层）。
 
         Returns:
             被占用返回 True。
         """
-        if any(o['x'] == x and o['y'] == y for o in self.obstacles):
+        if z == 0 and any(o['x'] == x and o['y'] == y for o in self.obstacles):
             return True
         for s in self.snakes:
             for b in s['body']:
-                if b['x'] == x and b['y'] == y:
+                if b['x'] == x and b['y'] == y and int(b.get('z') or 0) == z:
                     return True
         for f in self.foods:
-            if f['x'] == x and f['y'] == y:
+            if f['x'] == x and f['y'] == y and int(f.get('z') or 0) == z:
                 return True
         for p in self.powers:
-            if p['x'] == x and p['y'] == y:
+            if p['x'] == x and p['y'] == y and int(p.get('z') or 0) == z:
                 return True
         return False
 
-    def free_cell(self) -> dict | None:
+    def free_cell(self, z: int = 0) -> dict | None:
         """在可玩区域内随机找一个空格。
 
+        Args:
+            z: 目标层。
+
         Returns:
-            {'x','y'} 或 None（找不到时）。
+            {'x','y','z'} 或 None（找不到时）。
         """
         for _ in range(300):
             x = 1 + int(random.random() * (self.cols - 2))
             y = 1 + int(random.random() * (self.rows - 2))
-            if not self.occupied(x, y):
-                return {'x': x, 'y': y}
+            if not self.occupied(x, y, z):
+                return {'x': x, 'y': y, 'z': z}
         return None
 
+    def random_layer(self) -> int:
+        """3D 模式下随机取一层（2D 恒为 0）。"""
+        return int(random.random() * self.layers) if self.layers > 1 else 0
+
     def spawn_food(self) -> None:
-        """生成一个食物（18% 概率为金星）。"""
-        c = self.free_cell()
+        """生成一个食物（18% 概率为金星）；3D 模式下两层各自分布。"""
+        c = self.free_cell(self.random_layer())
         if c:
-            self.foods.append({'x': c['x'], 'y': c['y'], 'k': 2 if random.random() < 0.18 else 1})
+            self.foods.append({'x': c['x'], 'y': c['y'], 'z': c['z'], 'k': 2 if random.random() < 0.18 else 1})
 
     def spawn_power(self) -> None:
         """生成一个限时道具（速度/减速/护盾/穿墙，寿命 240 tick）。"""
-        c = self.free_cell()
+        c = self.free_cell(self.random_layer())
         if not c:
             return
         kinds = ['speed', 'slow', 'shield', 'ghost']
-        self.powers.append({'x': c['x'], 'y': c['y'], 'k': kinds[int(random.random() * len(kinds))], 'life': 240})
+        self.powers.append({'x': c['x'], 'y': c['y'], 'z': c['z'],
+                            'k': kinds[int(random.random() * len(kinds))], 'life': 240})
 
     # ------------------------------------------------------------------ 输入
-    def input(self, pid: int, dx: int, dy: int) -> None:
+    def input(self, pid: int, dx: int, dy: int, dz: int = 0) -> None:
         """接收一个方向输入（禁止 180° 掉头，队列最多 2 个）。
 
         Args:
             pid: 玩家连接 id。
             dx: 横向方向 -1/0/1。
             dy: 纵向方向 -1/0/1。
+            dz: 层方向 -1/0/1（仅 3D 模式有效；升降不改变平面朝向）。
         """
         s = next((v for v in self.snakes if v['pid'] == pid), None)
         if not s or not s['alive']:
             return
+        if dz:
+            if self.layers < 2:
+                return
+            target = int(s['z']) + (1 if dz > 0 else -1)
+            if not (0 <= target < self.layers):
+                return
+            if len(s['queue']) >= 2:
+                s['queue'].pop(0)
+            s['queue'].append({'x': 0, 'y': 0, 'z': 1 if dz > 0 else -1})
+            return
+        if dx == 0 and dy == 0:
+            return
         last = s['queue'][-1] if s['queue'] else s['dir']
+        if last.get('z'):
+            last = s['dir']
         if dx == -last['x'] and dy == -last['y']:
             return
         if dx == last['x'] and dy == last['y']:
@@ -292,29 +319,40 @@ class Game:
                 s['next_at'] = 0.0
 
             d = s['queue'].pop(0) if s['queue'] else s['dir']
-            s['dir'] = d
-            s['x'] += d['x']
-            s['y'] += d['y']
-            s['body'].insert(0, {'x': s['x'], 'y': s['y']})
-            if s['grow'] > 0:
-                s['grow'] -= 1
+            if d.get('z'):
+                nz = int(s['z']) + int(d['z'])
+                if 0 <= nz < self.layers:
+                    s['z'] = nz
+                    s['body'].insert(0, {'x': s['x'], 'y': s['y'], 'z': nz})
+                    if s['grow'] > 0:
+                        s['grow'] -= 1
+                    else:
+                        s['body'].pop()
             else:
-                s['body'].pop()
+                s['dir'] = d
+                s['x'] += d['x']
+                s['y'] += d['y']
+                s['body'].insert(0, {'x': s['x'], 'y': s['y'], 'z': s['z']})
+                if s['grow'] > 0:
+                    s['grow'] -= 1
+                else:
+                    s['body'].pop()
 
-            # 进食
+            # 进食（3D 模式只有同层才算吃到）
             for i in range(len(self.foods) - 1, -1, -1):
                 f = self.foods[i]
-                if f['x'] == s['x'] and f['y'] == s['y']:
+                if f['x'] == s['x'] and f['y'] == s['y'] and int(f.get('z') or 0) == int(s['z']):
                     gain = 30 if f['k'] == 2 else 10
                     s['score'] += gain
                     s['grow'] += int(self.diff['grow']) + (2 if f['k'] == 2 else 0)
                     self.foods.pop(i)
                     self.spawn_food()
-                    self.events.append({'t': 'eat', 'pid': s['pid'], 'p': gain, 'x': f['x'], 'y': f['y']})
+                    self.events.append({'t': 'eat', 'pid': s['pid'], 'p': gain,
+                                        'x': f['x'], 'y': f['y'], 'z': f.get('z', 0)})
             # 道具
             for i in range(len(self.powers) - 1, -1, -1):
                 p = self.powers[i]
-                if p['x'] == s['x'] and p['y'] == s['y']:
+                if p['x'] == s['x'] and p['y'] == s['y'] and int(p.get('z') or 0) == int(s['z']):
                     self.powers.pop(i)
                     if p['k'] == 'speed':
                         s['speedT'] = 60
@@ -335,33 +373,36 @@ class Game:
             if len(self.powers) < 2 and random.random() < 0.01:
                 self.spawn_power()
 
-            key = '%d,%d' % (s['x'], s['y'])
+            key = '%d,%d,%d' % (s['x'], s['y'], s['z'])
             heads.setdefault(key, []).append(s['pid'])
 
-        # 碰撞判定
+        # 碰撞判定（3D 模式只有同层才相撞；墙体只在 0 层）
         for s in self.snakes:
             if not s['alive'] or s['ghost'] > 0:
                 continue
+            sz = int(s['z'])
             hit = None
             if s['x'] < 0 or s['y'] < 0 or s['x'] >= self.cols or s['y'] >= self.rows:
                 hit = 'wall'
-            elif any(o['x'] == s['x'] and o['y'] == s['y'] for o in self.obstacles):
+            elif sz == 0 and any(o['x'] == s['x'] and o['y'] == s['y'] for o in self.obstacles):
                 hit = 'wall'
-            if not hit and len(heads.get('%d,%d' % (s['x'], s['y']), [])) > 1:
+            if not hit and len(heads.get('%d,%d,%d' % (s['x'], s['y'], sz), [])) > 1:
                 hit = 'head'
             if not hit:
                 for o in self.snakes:
                     if o is s:
                         for i in range(1, len(o['body'])):
-                            if o['body'][i]['x'] == s['x'] and o['body'][i]['y'] == s['y']:
+                            if (o['body'][i]['x'] == s['x'] and o['body'][i]['y'] == s['y']
+                                    and int(o['body'][i].get('z') or 0) == sz):
                                 hit = 'self'
                                 break
                     else:
-                        if o['alive'] and o['x'] == s['x'] and o['y'] == s['y']:
+                        if (o['alive'] and o['x'] == s['x'] and o['y'] == s['y']
+                                and int(o.get('z') or 0) == sz):
                             hit = 'head'
                         else:
                             for b in o['body']:
-                                if b['x'] == s['x'] and b['y'] == s['y']:
+                                if b['x'] == s['x'] and b['y'] == s['y'] and int(b.get('z') or 0) == sz:
                                     hit = 'body'
                                     break
                     if hit:
@@ -388,23 +429,28 @@ class Game:
         self.check_end()
 
     # ------------------------------------------------------------------ 回放
+    def _cell(self, x: int, y: int, z: int = 0) -> str:
+        """把 (x, y, z) 编成定长字符串；3D 模式把层号并入坐标下标。"""
+        idx = int(z) * self.cols * self.rows + int(x) * self.rows + int(y)
+        return _b36(idx).rjust(self.cell_w, '0')
+
     def record_frame(self) -> None:
         """录制一帧回放数据（字段与客户端 drawReplayFrame 完全对齐）。"""
         if len(self.rec_frames) >= MAX_REPLAY_FRAMES:
             return
-        w, rows = self.cell_w, self.rows
-        bodies = [''.join(_enc(c['x'], c['y'], rows, w) for c in s['body']) for s in self.snakes]
+        bodies = [''.join(self._cell(c['x'], c['y'], c.get('z', 0)) for c in s['body']) for s in self.snakes]
         segs = []
         for f in self.foods:
-            segs.append(_enc(f['x'], f['y'], rows, w) + ('1' if f.get('k') == 2 else '0'))
+            segs.append(self._cell(f['x'], f['y'], f.get('z', 0)) + ('1' if f.get('k') == 2 else '0'))
         for p in self.powers:
-            segs.append(_enc(p['x'], p['y'], rows, w) + _b36(_POWER_IDX.get(p.get('k'), 0)))
+            segs.append(self._cell(p['x'], p['y'], p.get('z', 0)) + _b36(_POWER_IDX.get(p.get('k'), 0)))
         self.rec_frames.append({
             'b': bodies,
             'f': ''.join(segs),
             'o': len(self.rec_obstacles),
             's': [int(s['score']) for s in self.snakes],
             'd': [_DIR_IDX.get((s['dir']['x'], s['dir']['y']), 0) for s in self.snakes],
+            'z': [int(s['z']) for s in self.snakes],
             'pt': '',
         })
 
@@ -415,6 +461,8 @@ class Game:
         skins = [hue_from_color(s['color'], i) for i, s in enumerate(self.snakes)]
         rec = {
             'mode': 'duel' if len(self.snakes) > 1 else 'single',
+            'dims': self.dims,
+            'layers': self.layers,
             'players': players,
             'skins': skins,
             'colors': [s['color'] for s in self.snakes],
@@ -450,7 +498,8 @@ class Game:
             for o in self.snakes:
                 if o['pid'] == s['pid'] or not o['alive']:
                     continue
-                if any(b['x'] == s['x'] and b['y'] == s['y'] for b in o['body']):
+                if any(b['x'] == s['x'] and b['y'] == s['y'] and int(b.get('z') or 0) == int(s['z'])
+                       for b in o['body']):
                     # 只记击杀数：双人对战里撞到对手身体不给分，这里同样不加分
                     o['kills'] += 1
                     break
@@ -518,13 +567,15 @@ class Game:
             'cd': self.countdown,
             'cols': self.cols,
             'rows': self.rows,
+            'dims': self.dims,
+            'layers': self.layers,
             'tick': self.tick,
             'map': self.map['id'],
             'diff': self.diff['name'],
             'elapsed': int(round(self.elapsed / 1000)),
             'snakes': [{
                 'pid': s['pid'], 'name': s['name'], 'color': s['color'], 'alive': s['alive'],
-                'body': s['body'], 'score': s['score'], 'kills': s['kills'],
+                'body': s['body'], 'score': s['score'], 'kills': s['kills'], 'z': s['z'],
                 'lives': self.lives.get(s['pid'], 0), 'dir': s['dir'],
             } for s in self.snakes],
             'foods': self.foods,

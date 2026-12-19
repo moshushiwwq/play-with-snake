@@ -43,9 +43,10 @@ class TestOnlineRules(unittest.TestCase):
     def _place(s, x, y, dx, dy):
         """把一条蛇摆到指定位置与朝向（身体四节沿反方向铺开）。"""
         s['x'], s['y'] = x, y
+        s['z'] = 0
         s['dir'] = {'x': dx, 'y': dy}
         s['queue'] = []
-        s['body'] = [{'x': x - dx * i, 'y': y - dy * i} for i in range(4)]
+        s['body'] = [{'x': x - dx * i, 'y': y - dy * i, 'z': 0} for i in range(4)]
 
     def test_two_players_first_crash_ends_round(self):
         """2 人局：一人撞墙即结束，幸存者获胜（双人行为）。"""
@@ -77,7 +78,7 @@ class TestOnlineRules(unittest.TestCase):
         self._place(g.snakes[0], 0, 6, -1, 0)
         self._place(g.snakes[1], 20, 12, 1, 0)
         self._place(g.snakes[2], 30, 18, 1, 0)
-        self._place(g.snakes[3], 8, 30, 1, 0)
+        self._place(g.snakes[3], 8, 26, 1, 0)
 
         g.step()
         self.assertFalse(g.snakes[0]['alive'])

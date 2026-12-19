@@ -66,6 +66,8 @@ def handle_message(service, conn, text: str) -> None:
             'diff': str(m.get('diff') or 'normal'),
             'password': str(m.get('password') or '')[:12],
             'isPublic': m.get('isPublic') is not False,
+            'dims': '3d' if str(m.get('dims') or '2d') == '3d' else '2d',
+            'bots': max(0, min(3, _int(m.get('bots'), 0))),
         }
         # 地图必须存在（经典或已上传的自制图），否则回落经典
         valid_ids = {x['id'] for x in service.map_list()}
@@ -73,6 +75,7 @@ def handle_message(service, conn, text: str) -> None:
             settings['map'] = 'classic'
         if settings['diff'] not in service.diffs:
             settings['diff'] = 'normal'
+        settings['bots'] = min(settings['bots'], max(0, settings['maxPlayers'] - 1))
         room = Room(service, conn, settings)
         if not room.code:
             conn.send({'t': 'err', 'msg': '房间号分配失败，请重试'})
@@ -80,11 +83,15 @@ def handle_message(service, conn, text: str) -> None:
         service.rooms[room.code] = room
         conn.name = clean_name(m.get('name') or conn.name, '房主')
         room.add_player(conn, conn.name)
+        for _ in range(room.settings['bots']):
+            room.add_bot()
         room.send_room(conn)
+        _send_room_extras(service, conn, room)
         service.broadcast_lobby()
-        service.log('房主 %s 开房 %s（%d人 / %s / %s%s）' % (
+        service.log('房主 %s 开房 %s（%d人 / %s / %s / %s%s）' % (
             conn.name, room.code, settings['maxPlayers'], room.map_def()['name'],
-            service.diffs[settings['diff']]['name'], ' / 有密码' if settings['password'] else ''))
+            service.diffs[settings['diff']]['name'], '3D' if settings['dims'] == '3d' else '2D',
+            ' / 有密码' if settings['password'] else ''))
         return
 
     if t == 'join':
@@ -110,6 +117,7 @@ def handle_message(service, conn, text: str) -> None:
             conn.room = room
             conn.role = 'spectator'
             room.send_room(conn)
+            _send_room_extras(service, conn, room)
             room.broadcast({'t': 'sys', 'msg': conn.name + ' 进入观战'})
             if room.game is not None:
                 conn.send({'t': 'state', 's': room.game.snapshot(), 'events': []})
@@ -117,8 +125,13 @@ def handle_message(service, conn, text: str) -> None:
             if room.state == 'playing':
                 conn.send({'t': 'err', 'msg': '本局已开始，可切换为观战', 'canSpectate': True})
                 return
+            # 有人机且还有真人空位：优先让真人顶掉一个人机
+            if room.bots and len(room.humans) < room.settings['maxPlayers']:
+                room.players.remove(room.bots[-1])
+                room.settings['bots'] = max(0, room.settings['bots'] - 1)
             room.add_player(conn, conn.name)
             room.send_room(conn)
+            _send_room_extras(service, conn, room)
             room.broadcast({'t': 'sys', 'msg': conn.name + ' 加入了房间'})
             room.try_auto_start()
             if room.last_result:
@@ -199,6 +212,21 @@ def handle_message(service, conn, text: str) -> None:
         if isinstance(m.get('password'), str):
             room.settings['password'] = m['password'][:12]
             room.pass_hash = hash_pass(m['password']) if m['password'] else None
+        if isinstance(m.get('dims'), str) and m['dims'] in ('2d', '3d'):
+            room.settings['dims'] = m['dims']
+        if m.get('bots') is not None:
+            want = max(0, min(3, _int(m.get('bots'), len(room.bots))))
+            room.settings['maxPlayers'] = max(room.settings['maxPlayers'], len(room.players))
+            want = min(want, max(0, room.settings['maxPlayers'] - len(room.humans)))
+            cur = len(room.bots)
+            while len(room.bots) > want:
+                room.players.remove(room.bots[-1])
+            while len(room.bots) < want:
+                if room.add_bot() is None:
+                    break
+            room.settings['bots'] = len(room.bots)
+            if cur != len(room.bots):
+                room.bot_brains.clear()
         room.send_room()
         service.broadcast_lobby()
         room.broadcast({'t': 'sys', 'msg': '房主更新了房间设置'})
@@ -209,12 +237,21 @@ def handle_message(service, conn, text: str) -> None:
         if room is None or room.game is None or room.game.phase != 'playing':
             return
         try:
-            dx, dy = int(m.get('x', 0)), int(m.get('y', 0))
+            dx, dy, dz = int(m.get('x', 0)), int(m.get('y', 0)), int(m.get('z', 0))
         except Exception:
+            return
+        if dz:
+            if abs(dz) != 1:
+                return
+            room.game.input(conn.id, 0, 0, dz)
             return
         if abs(dx) + abs(dy) != 1:
             return
         room.game.input(conn.id, dx, dy)
+        return
+
+    if t == 'chat':
+        service.send_chat(conn, m.get('text') or '')
         return
 
     if t == 'rematch':
@@ -224,10 +261,11 @@ def handle_message(service, conn, text: str) -> None:
         if room.state != 'over' and not (room.game is not None and room.game.phase == 'over'):
             return
         room.rematch_votes.add(conn.id)
-        needed = len(room.players)
+        needed = max(1, len(room.humans))  # 人机自动同意再来一局
         room.broadcast({'t': 'sys', 'msg': '%s 想再来一局（%d/%d）' % (
-            conn.name, len(room.rematch_votes), needed)})
-        if len(room.rematch_votes) >= needed:
+            conn.name, len([v for v in room.rematch_votes if any(p['id'] == v for p in room.humans)]),
+            needed)})
+        if len([v for v in room.rematch_votes if any(p['id'] == v for p in room.humans)]) >= needed:
             room.game = None
             room.start_game('全员再来一局', require_ready=False)
         else:
@@ -298,6 +336,29 @@ def handle_message(service, conn, text: str) -> None:
     if t == 'ping':
         conn.send({'t': 'pong', 'ts': m.get('ts')})
         return
+
+
+def _send_room_extras(service, conn, room) -> None:
+    """进房后补发聊天记录与当前公告（观战者同样需要）。"""
+    if service.chat is None:
+        return
+    try:
+        conn.send({'t': 'chatHist', 'room': room.code,
+                   'rows': service.chat.history(room.code, 40)})
+    except Exception:
+        pass
+    try:
+        ann = service.chat.get_announce()
+        if ann:
+            conn.send({'t': 'announce', 'ann': ann})
+    except Exception:
+        pass
+    try:
+        banned, until = service.chat.is_banned(getattr(conn, 'ip', '') or '')
+        if banned:
+            conn.send({'t': 'chatBan', 'until': until})
+    except Exception:
+        pass
 
 
 def _int(value, default: int = 0) -> int:

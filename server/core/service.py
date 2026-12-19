@@ -11,6 +11,7 @@ import time
 
 from shared.constants import DIFFS, MAX_ROOMS, ROOM_CODE_CHARS
 from server.core import world
+from server.core.bot import BotBrain
 from server.core.protocol import handle_message
 from server.core.util import clean_name  # noqa: F401  （对外复用的工具函数）
 from server.store.replays import new_replay_id
@@ -26,7 +27,7 @@ class GameService:
     """
 
     def __init__(self, leaderboard, online_board, ip_notes, custom_maps,
-                 snapshot_hz: int = 30, logger=None, replays=None):
+                 snapshot_hz: int = 30, logger=None, replays=None, chat=None):
         """初始化服务。
 
         Args:
@@ -37,12 +38,14 @@ class GameService:
             snapshot_hz: 快照频率。
             logger: 日志回调 fn(text, level='info')。
             replays: 回放存储（ReplayStore 或 None，None 时只入榜不存回放）。
+            chat: 聊天/禁言/公告存储（ChatStore 或 None）。
         """
         self.leaderboard = leaderboard
         self.online_board = online_board
         self.ip_notes = ip_notes
         self.custom_maps = custom_maps
         self.replays = replays
+        self.chat = chat
         self.snapshot_hz = max(5, min(60, int(snapshot_hz or 30)))
         self.rooms: dict[str, object] = {}
         self.conns: set = set()
@@ -191,6 +194,10 @@ class GameService:
             game: 已结束的对局（提供分数、长度与回放帧）。
         """
         payload = game.replay_payload()
+        rec = payload['rec']
+        if room.bots:
+            # 有人机的对局单独进「人机」榜，不与纯真人对局混排（回放里同样标记）
+            rec['mode'] = 'bot'
         rid = ''
         if self.replays is not None:
             try:
@@ -201,8 +208,9 @@ class GameService:
                 rid = ''
                 self.log('回放保存失败：%s' % e, 'warn')
 
-        rec = payload['rec']
         for i, p in enumerate(room.players):
+            if p.get('isBot'):
+                continue
             try:
                 score = int(rec['scores'][i] if i < len(rec['scores']) else 0)
                 length = int(rec['lens'][i] if i < len(rec['lens']) else 0)
@@ -222,6 +230,109 @@ class GameService:
         except Exception:
             pass
         self._changed()
+
+    # ---------------------------------------------------------------- 人机
+    def _step_bots(self, room) -> None:
+        """在每个逻辑帧前替人机做一次决策（只调 Game.input，不碰规则）。"""
+        g = room.game
+        if g is None or g.phase != 'playing':
+            return
+        for p in room.bots:
+            brain = room.bot_brains.get(p['id'])
+            if brain is None:
+                brain = BotBrain(p['id'], p.get('difficulty') or room.settings['diff'])
+                room.bot_brains[p['id']] = brain
+            try:
+                dx, dy, dz = brain.decide(g)
+            except Exception:
+                continue
+            if dx or dy or dz:
+                g.input(p['id'], dx, dy, dz)
+
+    # ---------------------------------------------------------------- 聊天
+    def chat_enabled(self) -> bool:
+        """聊天功能是否可用（未挂载存储时关闭）。"""
+        return self.chat is not None
+
+    def chat_ban_state(self, ip: str) -> tuple[bool, int]:
+        """查询某 IP 的禁言状态。"""
+        if self.chat is None:
+            return False, 0
+        return self.chat.is_banned(ip)
+
+    def send_chat(self, conn, text: str) -> None:
+        """处理一条聊天消息：限速、禁言校验、入档并广播到所在房间。
+
+        Args:
+            conn: 发送者连接。
+            text: 消息内容。
+        """
+        room = getattr(conn, 'room', None)
+        if self.chat is None or room is None:
+            return
+        ip = getattr(conn, 'ip', '') or ''
+        banned, until = self.chat.is_banned(ip)
+        if banned:
+            when = '永久' if not until else time.strftime('%Y-%m-%d %H:%M', time.localtime(until))
+            conn.send({'t': 'chatErr', 'msg': '你已被禁言（%s 解禁），无法发送消息' % when})
+            return
+        now = time.time()
+        if now - getattr(conn, 'last_chat', 0) < 1.2:
+            conn.send({'t': 'chatErr', 'msg': '发得太快了，稍等一秒'})
+            return
+        conn.last_chat = now
+        role = 'spectator' if getattr(conn, 'role', '') == 'spectator' else 'player'
+        msg = self.chat.add(room.code, getattr(conn, 'name', '') or '玩家', ip, text, role)
+        if msg is None:
+            return
+        room.broadcast({'t': 'chat', 'msg': self.chat.public(msg)})
+
+    def admin_delete_chat(self, msg_id: str) -> dict:
+        """管理员删除一条聊天，并从对应房间实时撤回。"""
+        if self.chat is None:
+            return {'ok': False, 'msg': '聊天功能未启用'}
+        msg = self.chat.delete(msg_id)
+        if not msg:
+            return {'ok': False, 'msg': '消息不存在或已被删除'}
+        room = self.rooms.get(msg.get('room') or '')
+        if room is not None:
+            room.broadcast({'t': 'chatDel', 'id': msg_id, 'by': '管理员'})
+        self.log('管理员删除聊天：%s %s' % (msg.get('name'), msg.get('text', '')[:30]))
+        return {'ok': True, 'msg': msg}
+
+    def admin_ban(self, ip: str, days: int, reason: str = '') -> dict:
+        """管理员按 IP 禁言（days=0 为永久），并即时通知在线连接。"""
+        if self.chat is None:
+            return {'ok': False, 'msg': '聊天功能未启用'}
+        r = self.chat.ban(ip, days, reason=reason)
+        if r.get('ok'):
+            for c in list(self.conns):
+                if (getattr(c, 'ip', '') or '') == r['ip']:
+                    c.send({'t': 'chatBan', 'days': days, 'until': r.get('until', 0)})
+            self.log('管理员禁言：%s（%s）' % (r['ip'], r['msg']))
+        r['bans'] = self.chat.ban_list()
+        return r
+
+    def admin_unban(self, ip: str) -> dict:
+        """管理员解除禁言。"""
+        if self.chat is None:
+            return {'ok': False, 'msg': '聊天功能未启用'}
+        ok = self.chat.unban(ip)
+        if ok:
+            for c in list(self.conns):
+                if (getattr(c, 'ip', '') or '') == ip:
+                    c.send({'t': 'chatUnban'})
+            self.log('管理员解除禁言：%s' % ip)
+        return {'ok': ok, 'msg': '已解除' if ok else '该 IP 不在禁言列表', 'bans': self.chat.ban_list()}
+
+    def set_announce(self, text: str, days: float = 0) -> dict:
+        """设置/清除公告并全网广播。"""
+        if self.chat is None:
+            return {'ok': False, 'msg': '聊天功能未启用'}
+        ann = self.chat.set_announce(text, days)
+        self.broadcast_all({'t': 'announce', 'ann': ann})
+        self.log('管理员更新公告：%s' % (ann.get('text') or '（已清除）'))
+        return {'ok': True, 'ann': ann}
 
     # ---------------------------------------------------------------- 驱动
     def tick(self, dt_ms: float) -> None:
@@ -243,6 +354,7 @@ class GameService:
                 guard = 0
                 while room.tick_acc >= step_ms and guard < 10:
                     room.tick_acc -= step_ms
+                    self._step_bots(room)
                     room.game.step()
                     guard += 1
                     if room.game.phase == 'over':
@@ -251,8 +363,9 @@ class GameService:
             # 全员准备自动开局
             if room.auto_start_at and now >= room.auto_start_at:
                 room.auto_start_at = 0.0
+                humans = room.humans
                 if room.state == 'waiting' and len(room.players) >= 2 and \
-                        all(p['ready'] for p in room.players):
+                        humans and all(p['ready'] for p in humans):
                     room.start_game('全员准备')
 
         # 快照

@@ -33,6 +33,7 @@ from server.net.http_api import HttpApi
 from server.net.ws_server import WsServer
 from server.paths import data_dir
 from server.store.auth import PanelAuth
+from server.store.chat import ChatStore
 from server.store.custom_maps import CustomMaps
 from server.store.ip_notes import IpNotes
 from server.store.leaderboard import Leaderboard
@@ -85,11 +86,12 @@ class ServerApp(QObject):
         self.custom_maps = CustomMaps(self.data_dir)
         self.online_board = OnlineBoard(self.data_dir, self.ip_notes)
         self.replays = ReplayStore(self.data_dir)
+        self.chat = ChatStore(self.data_dir)
         self.auth = PanelAuth(self.config.data.get('panelAuth'), self._persist_auth)
         self.service = GameService(
             self.leaderboard, self.online_board, self.ip_notes, self.custom_maps,
             snapshot_hz=self.config.snapshot_hz, logger=self.logbus.push,
-            replays=self.replays)
+            replays=self.replays, chat=self.chat)
         self.http = HttpApi(self.service, self.config, self.auth, APP_VERSION,
                             self.logbus.push, logbus=self.logbus)
         self.ws = WsServer(self.service, self.config)

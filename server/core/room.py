@@ -51,6 +51,8 @@ class Room:
             'diff': settings.get('diff', 'normal'),
             'password': str(settings.get('password', '') or ''),
             'isPublic': bool(settings.get('isPublic', True)),
+            'dims': '3d' if str(settings.get('dims') or '2d') == '3d' else '2d',
+            'bots': max(0, min(3, int(settings.get('bots') or 0))),
         }
         self.players: list[dict] = []
         self.spectators: list[dict] = []
@@ -62,12 +64,55 @@ class Room:
         self.rematch_votes: set[int] = set()
         self.tick_acc = 0.0
         self.auto_start_at = 0.0
+        self.bot_seq = 0
+        self.bot_brains: dict[int, object] = {}
         self.pass_hash = hash_pass(self.settings['password']) if self.settings['password'] else None
 
     @property
     def is_full(self) -> bool:
-        """房间是否已满。"""
+        """房间是否已满（人机也占席位）。"""
         return len(self.players) >= self.settings['maxPlayers']
+
+    @property
+    def humans(self) -> list[dict]:
+        """真人玩家。"""
+        return [p for p in self.players if not p.get('isBot')]
+
+    @property
+    def bots(self) -> list[dict]:
+        """人机玩家。"""
+        return [p for p in self.players if p.get('isBot')]
+
+    def add_bot(self, diff: str = '', name: str = '') -> dict | None:
+        """在空席位加入一个人机。
+
+        Args:
+            diff: 人机难度（默认跟随房间难度）。
+            name: 指定名称，留空按「人机N」自动命名。
+
+        Returns:
+            新人机记录；已满或无空位时为 None。
+        """
+        if self.is_full or len(self.players) >= 4:
+            return None
+        used = [p['color'] for p in self.players]
+        color = next((c for c in COLORS if c not in used), COLORS[0])
+        self.bot_seq += 1
+        used_names = {p['name'] for p in self.players}
+        nm = name or ('人机%d' % self.bot_seq)
+        while nm in used_names:
+            self.bot_seq += 1
+            nm = name or ('人机%d' % self.bot_seq)
+        p = {'id': -self.bot_seq, 'conn': None, 'name': nm[:12], 'color': color,
+             'ready': True, 'isBot': True, 'difficulty': diff or self.settings['diff']}
+        self.players.append(p)
+        return p
+
+    def clear_bots(self) -> None:
+        """清空全部人机席位。"""
+        self.players = [p for p in self.players if not p.get('isBot')]
+        self.bot_brains.clear()
+        self.settings['bots'] = 0
 
     def map_def(self) -> dict:
         """解析当前设置对应的地图（含自制图）。"""
@@ -85,7 +130,8 @@ class Room:
         """
         used = [p['color'] for p in self.players]
         color = next((c for c in COLORS if c not in used), COLORS[0])
-        p = {'id': conn.id, 'conn': conn, 'name': name, 'color': color, 'ready': False}
+        p = {'id': conn.id, 'conn': conn, 'name': name, 'color': color, 'ready': False,
+             'isBot': False}
         self.players.append(p)
         conn.room = self
         conn.role = 'player'
@@ -124,13 +170,17 @@ class Room:
             'mapName': m['name'],
             'diff': self.settings['diff'],
             'diffName': diff['name'],
+            'dims': self.settings['dims'],
+            'bots': len(self.bots),
+            'spectators': len(self.spectators),
             'hasPass': bool(self.pass_hash),
             'isPublic': bool(self.settings['isPublic']),
             'state': self.state,
             'round': self.round,
             'isFull': self.is_full,
             'players': [{'name': p['name'], 'color': p['color'], 'ready': p['ready'],
-                         'host': p['id'] == self.host_id} for p in self.players],
+                         'host': p['id'] == self.host_id, 'isBot': bool(p.get('isBot'))}
+                        for p in self.players],
         }
 
     def broadcast(self, obj: dict) -> None:
@@ -140,7 +190,8 @@ class Room:
             obj: 消息字典。
         """
         for p in self.players:
-            p['conn'].send(obj)
+            if p.get('conn') is not None:
+                p['conn'].send(obj)
         for s in self.spectators:
             s['conn'].send(obj)
 
@@ -159,12 +210,13 @@ class Room:
                           'spectate': False, 'color': me['color']} if me else
                          ({'name': spec['name'], 'host': False, 'spectate': True} if spec else None)),
                 'players': [{'name': p['name'], 'color': p['color'], 'ready': p['ready'],
-                             'host': p['id'] == self.host_id, 'idx': i} for i, p in enumerate(self.players)],
+                             'host': p['id'] == self.host_id, 'isBot': bool(p.get('isBot')),
+                             'idx': i} for i, p in enumerate(self.players)],
                 'spectators': len(self.spectators),
                 'readyCount': sum(1 for p in self.players if p['ready']),
             })
         for p in self.players:
-            if p['conn'] is not target:
+            if p.get('conn') is not None and p['conn'] is not target:
                 p['conn'].send({'t': 'roomUpdate', 'room': self.public_info()})
         for s in self.spectators:
             if s['conn'] is not target:
@@ -182,29 +234,32 @@ class Room:
             {'ok': bool, 'msg': str, 'notReady': list}。
         """
         if len(self.players) < 2:
-            return {'ok': False, 'msg': '至少需要 2 名玩家'}
+            return {'ok': False, 'msg': '至少需要 2 名玩家（可加人机补位）'}
         if self.game is not None and self.game.phase != 'over':
             return {'ok': False, 'msg': '当前对局还没结束'}
         if require_ready:
-            not_ready = [p['name'] for p in self.players if not p['ready']]
+            not_ready = [p['name'] for p in self.humans if not p['ready']]
             if not_ready:
                 return {
                     'ok': False,
                     'notReady': not_ready,
                     'msg': '还有玩家未准备：%s（%d/%d 已准备）' % (
-                        '、'.join(not_ready), len(self.players) - len(not_ready), len(self.players)),
+                        '、'.join(not_ready), len(self.humans) - len(not_ready), len(self.humans)),
                 }
         self.round += 1
         self.state = 'playing'
         self.rematch_votes.clear()
         self.game = Game(self, self.map_def())
+        self.bot_brains.clear()
         for p in self.players:
             p['ready'] = False
         self.broadcast({
             't': 'start', 'round': self.round, 'by': by_name,
             'map': self.settings['map'], 'diff': self.settings['diff'],
+            'dims': self.game.dims, 'layers': self.game.layers,
             'cols': self.game.cols, 'rows': self.game.rows,
-            'players': [{'name': p['name'], 'color': p['color'], 'id': p['id']} for p in self.players],
+            'players': [{'name': p['name'], 'color': p['color'], 'id': p['id'],
+                         'isBot': bool(p.get('isBot'))} for p in self.players],
         })
         self.send_room()
         self.service.log('房间 %s 第 %d 局开始，玩家 %s' % (
@@ -225,10 +280,11 @@ class Room:
 
     def try_auto_start(self) -> None:
         """全员准备后延迟 0.9 秒自动开局（由 GameService.tick 检查时间点）。"""
+        humans = self.humans
         if len(self.players) < 2:
             self.auto_start_at = 0.0
             return
-        if not all(p['ready'] for p in self.players):
+        if not humans or not all(p['ready'] for p in humans):
             self.auto_start_at = 0.0
             return
         if not self.auto_start_at:

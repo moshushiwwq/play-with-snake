@@ -90,13 +90,21 @@ def _build_obstacles(map_id: str, cols: int, rows: int) -> list[list[int]]:
     return [[x, y] for (x, y) in sorted(walls)]
 
 
+# 唯一地图尺寸：42×28（宽高比 1:1.5）。
+# 版本 4 起不再提供「小 / 中 / 大」与宽高比选择，所有模式、所有自制地图都用这一张大地图。
+MAP_COLS = 42
+MAP_ROWS = 28
+
+# 3D 模式：z 轴两层（0 = 地面层，1 = 上层）；2D 模式只用 0 层
+MAX_LAYER = 1
+
 # 经典地图（obstacles 在导入时填充）
 MAPS: dict[str, dict] = {
-    'classic': {'name': '经典空地', 'desc': '无障碍，纯走位', 'cols': 48, 'rows': 36},
-    'cross': {'name': '十字迷宫', 'desc': '中央十字墙', 'cols': 48, 'rows': 36},
-    'pillars': {'name': '石柱阵', 'desc': '均匀石柱，考验绕行', 'cols': 48, 'rows': 36},
-    'tunnel': {'name': '回字走廊', 'desc': '外圈留墙，中间开阔', 'cols': 48, 'rows': 36},
-    'arena': {'name': '竞技场', 'desc': '四周与中央小墙', 'cols': 52, 'rows': 38},
+    'classic': {'name': '经典空地', 'desc': '无障碍，纯走位', 'cols': MAP_COLS, 'rows': MAP_ROWS},
+    'cross': {'name': '十字迷宫', 'desc': '中央十字墙', 'cols': MAP_COLS, 'rows': MAP_ROWS},
+    'pillars': {'name': '石柱阵', 'desc': '均匀石柱，考验绕行', 'cols': MAP_COLS, 'rows': MAP_ROWS},
+    'tunnel': {'name': '回字走廊', 'desc': '外圈留墙，中间开阔', 'cols': MAP_COLS, 'rows': MAP_ROWS},
+    'arena': {'name': '竞技场', 'desc': '四周与中央小墙', 'cols': MAP_COLS, 'rows': MAP_ROWS},
 }
 
 for _id, _m in MAPS.items():

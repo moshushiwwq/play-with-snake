@@ -8,11 +8,48 @@ from __future__ import annotations
 import os
 import re
 
-from shared.constants import MAPS
+from shared.constants import MAP_COLS, MAP_ROWS, MAPS
 from server.store.jsonstore import load_json, save_json
 
 MAX_MAPS = 200
 ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
+
+
+def normalize_map(raw: dict) -> dict:
+    """把任意尺寸的旧地图等比缩放到唯一尺寸 42×28。"""
+    item = dict(raw)
+    try:
+        cols = int(item.get('cols') or MAP_COLS)
+        rows = int(item.get('rows') or MAP_ROWS)
+    except Exception:
+        cols, rows = MAP_COLS, MAP_ROWS
+    cols = max(1, cols)
+    rows = max(1, rows)
+    walls = item.get('walls')
+    out: list[list[int]] = []
+    seen = set()
+    if isinstance(walls, list):
+        for w in walls:
+            try:
+                x, y = int(w[0]), int(w[1])
+            except Exception:
+                continue
+            if cols != MAP_COLS:
+                x = int(x * MAP_COLS / cols)
+            if rows != MAP_ROWS:
+                y = int(y * MAP_ROWS / rows)
+            x = min(MAP_COLS - 1, max(0, x))
+            y = min(MAP_ROWS - 1, max(0, y))
+            if (x, y) in seen:
+                continue
+            seen.add((x, y))
+            out.append([x, y])
+    item['cols'] = MAP_COLS
+    item['rows'] = MAP_ROWS
+    item['walls'] = out
+    if item.get('mode') not in ('single', 'duel'):
+        item['mode'] = 'single'
+    return item
 
 
 def validate_map(raw: dict) -> tuple[dict | None, str]:
@@ -35,29 +72,18 @@ def validate_map(raw: dict) -> tuple[dict | None, str]:
     if not name:
         return None, '地图名称不能为空'
     try:
-        cols = int(raw.get('cols'))
-        rows = int(raw.get('rows'))
+        cols = int(raw.get('cols') or MAP_COLS)
+        rows = int(raw.get('rows') or MAP_ROWS)
     except Exception:
         return None, '地图尺寸非法'
-    if not (8 <= cols <= 60 and 8 <= rows <= 60):
-        return None, '地图尺寸需在 8–60 之间'
+    if not (1 <= cols <= 60 and 1 <= rows <= 60):
+        return None, '地图尺寸非法（宽高需在 1–60 格之间）'
     walls = raw.get('walls')
     if not isinstance(walls, list):
         return None, '墙体数据缺失'
-    out_walls: list[list[int]] = []
-    seen = set()
-    for w in walls[:int(cols * rows * 0.45) + 1]:
-        try:
-            x, y = int(w[0]), int(w[1])
-        except Exception:
-            return None, '墙体坐标非法'
-        if not (0 <= x < cols and 0 <= y < rows):
-            return None, '墙体坐标超出地图范围'
-        if (x, y) in seen:
-            continue
-        seen.add((x, y))
-        out_walls.append([x, y])
-    if len(out_walls) > int(cols * rows * 0.45):
+    scaled = normalize_map({'cols': cols, 'rows': rows, 'walls': walls})
+    out_walls = scaled['walls']
+    if len(out_walls) > int(MAP_COLS * MAP_ROWS * 0.45):
         return None, '墙体数量过多（不得超过格子的 45%）'
     mode = str(raw.get('mode') or 'single')
     if mode not in ('single', 'duel'):
@@ -67,8 +93,8 @@ def validate_map(raw: dict) -> tuple[dict | None, str]:
         'name': name,
         'author': str(raw.get('author') or '')[:24],
         'mode': mode,
-        'cols': cols,
-        'rows': rows,
+        'cols': MAP_COLS,
+        'rows': MAP_ROWS,
         'walls': out_walls,
         'wallPass': bool(raw.get('wallPass')),
     }, ''
@@ -87,7 +113,7 @@ class CustomMaps:
         self.items: list[dict] = []
         raw = load_json(self.path, [])
         if isinstance(raw, list):
-            self.items = [m for m in raw if isinstance(m, dict) and m.get('id')]
+            self.items = [normalize_map(m) for m in raw if isinstance(m, dict) and m.get('id')]
 
     def save(self) -> bool:
         """落盘。"""

@@ -13,7 +13,94 @@ from urllib.parse import parse_qs, urlparse
 
 from server.paths import resource_path
 from server.store.auth import COOKIE_NAME, DEFAULT_USER
+from server.store.replays import new_replay_id
 from server.sys import autostart
+
+MAX_UPLOAD_FRAMES = 1600
+_B36 = set('0123456789abcdefghijklmnopqrstuvwxyz')
+
+
+def validate_replay_upload(body: dict) -> tuple[dict | None, str]:
+    """校验客户端上传的回放（单机 / 双人 / 人机）。
+
+    Args:
+        body: {rec, frames} 请求体。
+
+    Returns:
+        (规整后的回放, 错误信息)；成功时错误信息为空。
+    """
+    if not isinstance(body, dict):
+        return None, '回放格式错误'
+    frames = body.get('frames')
+    rec = body.get('rec')
+    if not isinstance(frames, list) or not frames:
+        return None, '回放没有帧数据'
+    if len(frames) > MAX_UPLOAD_FRAMES:
+        return None, '回放过长（最多 %d 帧）' % MAX_UPLOAD_FRAMES
+    if not isinstance(rec, dict):
+        return None, '回放记录信息缺失'
+    out_rec = dict(rec)
+    try:
+        cols = int(out_rec.get('cols') or 42)
+        rows = int(out_rec.get('rows') or 28)
+    except Exception:
+        cols, rows = 42, 28
+    if cols != 42 or rows != 28:
+        # 旧版本录制的回放尺寸一律按唯一地图尺寸修正
+        cols, rows = 42, 28
+    out_rec['cols'] = cols
+    out_rec['rows'] = rows
+    out_rec['dims'] = '3d' if str(out_rec.get('dims') or '2d') == '3d' else '2d'
+    try:
+        cw = int(out_rec.get('cellCode') or 2)
+    except Exception:
+        cw = 2
+    if cw not in (2, 3):
+        cw = 3 if out_rec['dims'] == '3d' else 2
+    out_rec['cellCode'] = cw
+    if out_rec.get('mode') not in ('single', 'duel', 'bot'):
+        out_rec['mode'] = 'single'
+    players = out_rec.get('players')
+    if not isinstance(players, list) or not players:
+        return None, '回放缺少玩家信息'
+    out_rec['players'] = [str(x)[:12] for x in players[:4]]
+    scores = out_rec.get('scores')
+    out_rec['scores'] = [int(s or 0) for s in scores[:4]] if isinstance(scores, list) else []
+    obstacles = out_rec.get('obstacles')
+    walls = []
+    if isinstance(obstacles, list):
+        for w in obstacles[:int(42 * 28 * 0.45)]:
+            try:
+                x, y = int(w[0]), int(w[1])
+            except Exception:
+                continue
+            if 0 <= x < 42 and 0 <= y < 28:
+                walls.append([x, y])
+    out_rec['obstacles'] = walls
+    out_rec['uploaded'] = True
+    if not out_rec.get('date'):
+        import time
+        out_rec['date'] = time.strftime('%Y-%m-%d %H:%M')
+    clean_frames = []
+    for fr in frames:
+        if not isinstance(fr, dict) or not isinstance(fr.get('b'), list):
+            return None, '回放帧格式错误'
+        bodies = []
+        for b in fr['b'][:4]:
+            s = str(b or '')
+            if len(s) % cw != 0 or any(ch not in _B36 for ch in s):
+                return None, '回放坐标编码损坏'
+            bodies.append(s)
+        clean_frames.append({
+            'b': bodies,
+            'f': str(fr.get('f') or ''),
+            'o': int(fr.get('o') or len(walls)),
+            's': [int(v or 0) for v in (fr.get('s') or [])][:4],
+            'd': [int(v or 0) for v in (fr.get('d') or [])][:4],
+            'z': [int(v or 0) for v in (fr.get('z') or [])][:4],
+            'pt': str(fr.get('pt') or ''),
+        })
+    return {'rec': out_rec, 'frames': clean_frames}, ''
 
 
 def _read_cookie(header: str | None, name: str) -> str:
@@ -55,6 +142,7 @@ class HttpApi:
         self.version = version
         self.logger = logger
         self.logbus = logbus
+        self._last_upload: dict[str, float] = {}
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -171,6 +259,37 @@ class HttpApi:
                         'rec': payload.get('rec') or {},
                         'frames': payload.get('frames') or [],
                     })
+                    return
+                if path == '/api/replays':
+                    try:
+                        limit = int((qs.get('limit') or ['30'])[0])
+                    except Exception:
+                        limit = 30
+                    rows = svc.replays.list_meta(limit) if getattr(svc, 'replays', None) is not None else []
+                    self._json({'ok': True, 'rows': rows})
+                    return
+                if path == '/api/announce':
+                    ann = svc.chat.get_announce() if getattr(svc, 'chat', None) is not None else {}
+                    self._json({'ok': True, 'ann': ann})
+                    return
+                if path == '/api/chat/bans':
+                    if not api.auth.authed(self._token()):
+                        self._json({'ok': False, 'msg': '需要登录'}, 401)
+                        return
+                    rows = svc.chat.ban_list() if getattr(svc, 'chat', None) is not None else []
+                    self._json({'ok': True, 'rows': rows})
+                    return
+                if path == '/api/chat':
+                    if not api.auth.authed(self._token()):
+                        self._json({'ok': False, 'msg': '需要登录'}, 401)
+                        return
+                    try:
+                        limit = int((qs.get('limit') or ['120'])[0])
+                    except Exception:
+                        limit = 120
+                    room_code = (qs.get('room') or [''])[0].upper()
+                    rows = svc.chat.admin_list(limit, room_code) if getattr(svc, 'chat', None) is not None else []
+                    self._json({'ok': True, 'rows': rows})
                     return
                 if path == '/api/maps':
                     with svc.lock:
@@ -295,6 +414,71 @@ class HttpApi:
                         (api.logger or svc.log)('自制地图已上传：%s（%s）' % (
                             body.get('name') or '-', body.get('id') or '-'))
                     self._json({'ok': ok, 'msg': msg}, 200 if ok else 400)
+                    return
+
+                if path == '/api/replay/upload':
+                    import time
+                    ip = self.ip
+                    now = time.time()
+                    if now - api._last_upload.get(ip, 0) < 3:
+                        self._json({'ok': False, 'msg': '上传太频繁，请稍后再试'}, 429)
+                        return
+                    payload, err = validate_replay_upload(body)
+                    if not payload:
+                        self._json({'ok': False, 'msg': err}, 400)
+                        return
+                    if getattr(svc, 'replays', None) is None:
+                        self._json({'ok': False, 'msg': '服务器未启用回放存储'}, 400)
+                        return
+                    api._last_upload[ip] = now
+                    rid = 'u' + new_replay_id()
+                    if not svc.replays.save(rid, payload):
+                        self._json({'ok': False, 'msg': '回放保存失败'}, 500)
+                        return
+                    (api.logger or svc.log)('回放已上传：%s（%s，%d 帧）' % (
+                        rid, '/'.join(payload['rec'].get('players') or []), len(payload['frames'])))
+                    self._json({'ok': True, 'msg': '回放已上传，所有人可在「回放库」点播', 'id': rid})
+                    return
+
+                if path == '/api/chat/delete':
+                    if not api.auth.authed(self._token()):
+                        self._json({'ok': False, 'msg': '需要登录'}, 401)
+                        return
+                    r = svc.admin_delete_chat(str(body.get('id') or ''))
+                    self._json(r, 200 if r.get('ok') else 400)
+                    return
+
+                if path == '/api/chat/ban':
+                    if not api.auth.authed(self._token()):
+                        self._json({'ok': False, 'msg': '需要登录'}, 401)
+                        return
+                    try:
+                        days = int(body.get('days') if body.get('days') is not None else 1)
+                    except Exception:
+                        days = 1
+                    r = svc.admin_ban(str(body.get('ip') or '').strip(), days,
+                                      str(body.get('reason') or ''))
+                    self._json(r, 200 if r.get('ok') else 400)
+                    return
+
+                if path == '/api/chat/unban':
+                    if not api.auth.authed(self._token()):
+                        self._json({'ok': False, 'msg': '需要登录'}, 401)
+                        return
+                    r = svc.admin_unban(str(body.get('ip') or '').strip())
+                    self._json(r, 200 if r.get('ok') else 400)
+                    return
+
+                if path == '/api/announce':
+                    if not api.auth.authed(self._token()):
+                        self._json({'ok': False, 'msg': '需要登录'}, 401)
+                        return
+                    try:
+                        days = float(body.get('days') if body.get('days') is not None else 0)
+                    except Exception:
+                        days = 0
+                    r = svc.set_announce(str(body.get('text') or ''), days)
+                    self._json(r)
                     return
 
                 if path == '/api/auth/login':

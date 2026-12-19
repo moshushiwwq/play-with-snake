@@ -10,6 +10,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from server.core.service import GameService
+from server.store.chat import ChatStore
 from server.store.custom_maps import CustomMaps
 from server.store.ip_notes import IpNotes
 from server.store.leaderboard import Leaderboard
@@ -83,4 +84,5 @@ def make_service(tmpdir: str | None = None, snapshot_hz: int = 30, logger=None) 
     online_board = OnlineBoard(d, ip_notes)
     replays = ReplayStore(d)
     return GameService(leaderboard, online_board, ip_notes, custom_maps,
-                       snapshot_hz=snapshot_hz, logger=logger, replays=replays)
+                       snapshot_hz=snapshot_hz, logger=logger, replays=replays,
+                       chat=ChatStore(d))

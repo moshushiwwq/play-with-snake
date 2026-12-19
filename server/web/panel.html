@@ -185,6 +185,64 @@ td.mono{font-family:ui-monospace,Consolas,monospace}
     <div class="note" style="margin-top:8px">异常数据（校验码不符）在服务端会被直接过滤，不会出现在榜单中。</div>
   </section>
 
+  <!-- 公告管理 -->
+  <section class="card" id="announceCard">
+    <h2>
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4h3l6 4V6L7 10z"/><path d="M17 9a4 4 0 0 1 0 6"/></svg>
+      公告
+    </h2>
+    <div class="row">
+      <label>内容</label>
+      <input type="text" id="annText" maxlength="120" placeholder="显示在所有客户端顶部的公告，留空即清除" style="flex:1">
+    </div>
+    <div class="row">
+      <label>持续天数</label>
+      <input type="number" id="annDays" min="0" max="365" value="0" style="width:90px">
+      <button class="primary" id="btnAnnSave">发布公告</button>
+      <button class="danger" id="btnAnnClear">清除公告</button>
+    </div>
+    <div class="msg" id="annMsg"></div>
+    <div class="note">0 天表示长期有效（直到手动清除）。发布后所有在线客户端立即弹出，离线玩家下次连接也会看到。</div>
+  </section>
+
+  <!-- 聊天管理 -->
+  <section class="card" id="chatCard">
+    <h2>
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.6h16v10.2H9.4L4 20z"/></svg>
+      聊天管理
+    </h2>
+    <div class="row">
+      <label>房间码</label>
+      <input type="text" id="chatRoom" maxlength="4" placeholder="留空看全部" style="width:110px">
+      <button class="primary" id="btnChatRefresh">刷新聊天</button>
+      <button id="btnChatAuto">自动刷新：关</button>
+    </div>
+    <div class="msg" id="chatMsg"></div>
+    <div id="chatBox"><div class="empty">加载中…</div></div>
+    <div class="note">点「删除」会立即从对应房间的聊天框里撤回；点「禁言」按该条消息的来源 IP 封禁发言。</div>
+  </section>
+
+  <!-- 禁言管理 -->
+  <section class="card" id="banCard">
+    <h2>
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M6.5 6.5l11 11"/></svg>
+      禁言名单
+    </h2>
+    <div class="row">
+      <label>IP</label>
+      <input type="text" id="banIp" placeholder="例如 192.168.1.23" style="flex:1">
+    </div>
+    <div class="row">
+      <label>天数</label>
+      <input type="number" id="banDays" min="0" max="3650" value="1" style="width:90px">
+      <input type="text" id="banReason" maxlength="30" placeholder="原因（可选）" style="flex:1">
+      <button class="danger" id="btnBanAdd">封禁该 IP</button>
+    </div>
+    <div class="msg" id="banMsg"></div>
+    <div id="banBox"><div class="empty">加载中…</div></div>
+    <div class="note">天数填 0 表示永久封禁。被禁言者仍可正常游玩与观战，只是不能发聊天；删除对话不会解除禁言。</div>
+  </section>
+
   <!-- 运行日志 -->
   <section class="card" id="logCard">
     <h2>
@@ -245,6 +303,9 @@ td.mono{font-family:ui-monospace,Consolas,monospace}
         $('loginCard').style.display = needLogin ? '' : 'none';
         $('accountCard').style.display = needLogin ? 'none' : '';
         $('settingsCard').style.display = needLogin ? 'none' : '';
+        $('announceCard').style.display = needLogin ? 'none' : '';
+        $('chatCard').style.display = needLogin ? 'none' : '';
+        $('banCard').style.display = needLogin ? 'none' : '';
         $('logCard').style.display = needLogin ? 'none' : '';
         $('pwState').textContent = authState.enabled
           ? (authState.authed ? '已设置（已登录）' : '已设置（未登录）')
@@ -311,6 +372,110 @@ td.mono{font-family:ui-monospace,Consolas,monospace}
       });
   }
 
+  function loadAnnounce(){
+    return fetch('/api/announce', { cache:'no-store' })
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        var a = (j && j.ann) || {};
+        $('annText').value = a.text || '';
+        if (a.until){
+          var left = Math.max(0, Math.round((a.until - Date.now() / 1000) / 86400));
+          setMsg($('annMsg'), '当前公告剩余约 ' + left + ' 天', 'ok');
+        } else if (a.text){
+          setMsg($('annMsg'), '当前公告长期有效', 'ok');
+        } else {
+          setMsg($('annMsg'), '', '');
+        }
+      })
+      .catch(function(){});
+  }
+
+  function loadChat(){
+    if (!authenticated()) return Promise.resolve();
+    var room = ($('chatRoom').value || '').trim().toUpperCase();
+    var box = $('chatBox');
+    return fetch('/api/chat?limit=120' + (room ? ('&room=' + encodeURIComponent(room)) : ''), { cache:'no-store' })
+      .then(function(r){
+        if (r.status === 401) throw new Error('需要登录后查看聊天');
+        return r.json();
+      })
+      .then(function(j){
+        var rows = (j && j.rows) || [];
+        if (!rows.length){ box.innerHTML = '<div class="empty">暂无聊天记录</div>'; return; }
+        var html = '<table><thead><tr><th>时间</th><th>房间</th><th>玩家</th><th>身份</th><th>IP</th><th>内容</th><th>操作</th></tr></thead><tbody>';
+        rows.forEach(function(r){
+          html += '<tr><td class="mono">' + esc(r.time || '-') + '</td>' +
+            '<td class="mono">' + esc(r.room || '-') + '</td>' +
+            '<td>' + esc(r.name || '-') + '</td>' +
+            '<td>' + (r.role === 'spectator' ? '观战' : '玩家') + '</td>' +
+            '<td class="mono">' + esc(r.ip || '-') + '</td>' +
+            '<td>' + esc(r.text || '') + '</td>' +
+            '<td><button class="danger" data-del="' + esc(r.id) + '">删除</button> ' +
+            '<button data-ban="' + esc(r.ip || '') + '">禁言</button></td></tr>';
+        });
+        html += '</tbody></table>';
+        box.innerHTML = html;
+        box.querySelectorAll('[data-del]').forEach(function(b){
+          b.onclick = function(){
+            if (!confirm('确定删除这条聊天吗？房间内会立即撤回显示。')) return;
+            post('/api/chat/delete', { id: b.getAttribute('data-del') }).then(function(x){
+              setMsg($('chatMsg'), (x && x.msg) || (x.ok ? '已删除' : '删除失败'), x && x.ok ? 'ok' : 'err');
+              loadChat();
+            });
+          };
+        });
+        box.querySelectorAll('[data-ban]').forEach(function(b){
+          b.onclick = function(){
+            var ip = b.getAttribute('data-ban') || '';
+            if (!ip){ setMsg($('chatMsg'), '该条消息没有来源 IP', 'err'); return; }
+            $('banIp').value = ip;
+            $('banDays').focus();
+            setMsg($('chatMsg'), '已填入禁言 IP，设置天数后点「封禁该 IP」', 'ok');
+          };
+        });
+      })
+      .catch(function(e){
+        box.innerHTML = '<div class="empty">' + esc(e.message || '聊天加载失败') + '</div>';
+      });
+  }
+
+  function loadBans(){
+    if (!authenticated()) return Promise.resolve();
+    var box = $('banBox');
+    return fetch('/api/chat/bans', { cache:'no-store' })
+      .then(function(r){
+        if (r.status === 401) throw new Error('需要登录后查看禁言名单');
+        return r.json();
+      })
+      .then(function(j){
+        var rows = (j && j.rows) || [];
+        if (!rows.length){ box.innerHTML = '<div class="empty">当前没有禁言记录</div>'; return; }
+        var html = '<table><thead><tr><th>IP</th><th>天数</th><th>到期时间</th><th>原因</th><th>操作人</th><th>操作</th></tr></thead><tbody>';
+        rows.forEach(function(r){
+          html += '<tr><td class="mono">' + esc(r.ip || '-') + '</td>' +
+            '<td>' + (r.days ? (r.days + ' 天') : '永久') + '</td>' +
+            '<td class="mono">' + (r.until ? esc(new Date(r.until * 1000).toLocaleString()) : '永久') + '</td>' +
+            '<td>' + esc(r.reason || '-') + '</td>' +
+            '<td>' + esc(r.by || '管理员') + '</td>' +
+            '<td><button data-unban="' + esc(r.ip || '') + '">解除</button></td></tr>';
+        });
+        html += '</tbody></table>';
+        box.innerHTML = html;
+        box.querySelectorAll('[data-unban]').forEach(function(b){
+          b.onclick = function(){
+            post('/api/chat/unban', { ip: b.getAttribute('data-unban') }).then(function(x){
+              setMsg($('banMsg'), (x && x.msg) || (x.ok ? '已解除' : '解除失败'), x && x.ok ? 'ok' : 'err');
+              loadBans();
+            });
+          };
+        });
+      })
+      .catch(function(e){
+        box.innerHTML = '<div class="empty">' + esc(e.message || '禁言名单加载失败') + '</div>';
+      });
+  }
+
+
   $('btnLogin').onclick = function(){
     var u = $('loginUser').value.trim();
     var pwd = $('loginPass').value;
@@ -319,7 +484,7 @@ td.mono{font-family:ui-monospace,Consolas,monospace}
       if (j.ok){
         setMsg($('loginMsg'), '登录成功', 'ok');
         $('loginPass').value = '';
-        status().then(function(){ loadSettings(); loadBoard(); loadLogs(); startLogTimer(); });
+        status().then(function(){ loadSettings(); loadBoard(); loadLogs(); loadAnnounce(); loadChat(); loadBans(); startLogTimer(); });
       } else {
         setMsg($('loginMsg'), j.msg || '登录失败', 'err');
       }
@@ -442,13 +607,60 @@ td.mono{font-family:ui-monospace,Consolas,monospace}
     });
   };
 
+  /* ---------------- 公告 ---------------- */
+  $('btnAnnSave').onclick = function(){
+    var text = ($('annText').value || '').trim();
+    if (!text){
+      setMsg($('annMsg'), '公告内容不能为空；如需下架请点「清除公告」', 'err');
+      return;
+    }
+    post('/api/announce', { text: text, days: Number($('annDays').value) || 0 }).then(function(j){
+      setMsg($('annMsg'), (j && j.msg) || (j.ok ? '公告已发布' : '发布失败'), j && j.ok ? 'ok' : 'err');
+      if (j && j.ok) loadAnnounce();
+    });
+  };
+  $('btnAnnClear').onclick = function(){
+    if (!confirm('确定清除当前公告吗？所有客户端的公告条会立即消失。')) return;
+    post('/api/announce', { text: '', days: 0 }).then(function(j){
+      setMsg($('annMsg'), (j && j.ok) ? '公告已清除' : '清除失败', j && j.ok ? 'ok' : 'err');
+      if (j && j.ok){ $('annText').value = ''; loadAnnounce(); }
+    });
+  };
+
+  /* ---------------- 聊天 ---------------- */
+  var chatTimer = null;
+  $('btnChatRefresh').onclick = function(){ loadChat(); };
+  $('btnChatAuto').onclick = function(){
+    if (chatTimer){
+      clearInterval(chatTimer); chatTimer = null;
+      $('btnChatAuto').textContent = '自动刷新：关';
+    } else {
+      chatTimer = setInterval(function(){ loadChat(); }, 4000);
+      $('btnChatAuto').textContent = '自动刷新：开';
+      loadChat();
+    }
+  };
+  $('chatRoom').onkeydown = function(e){ if (e.key === 'Enter') loadChat(); };
+
+  /* ---------------- 禁言 ---------------- */
+  $('btnBanAdd').onclick = function(){
+    var ip = ($('banIp').value || '').trim();
+    if (!ip){ setMsg($('banMsg'), '请先填写要封禁的 IP', 'err'); return; }
+    var days = Number($('banDays').value);
+    if (!isFinite(days) || days < 0) days = 1;
+    post('/api/chat/ban', { ip: ip, days: days, reason: ($('banReason').value || '').trim() }).then(function(j){
+      setMsg($('banMsg'), (j && j.msg) || (j.ok ? '已封禁' : '封禁失败'), j && j.ok ? 'ok' : 'err');
+      if (j && j.ok){ loadBans(); loadChat(); }
+    });
+  };
+
   $('btnLogout').onclick = function(){
     post('/api/auth/logout', {}).then(function(){ status(); });
   };
-  $('btnRefresh').onclick = function(){ status().then(function(){ loadSettings(); loadBoard(); loadLogs(); }); };
+  $('btnRefresh').onclick = function(){ status().then(function(){ loadSettings(); loadBoard(); loadLogs(); loadAnnounce(); loadChat(); loadBans(); }); };
 
   status().then(function(st){
-    if (!st.enabled || st.authed){ loadSettings(); loadBoard(); loadLogs(); startLogTimer(); }
+    if (!st.enabled || st.authed){ loadSettings(); loadBoard(); loadLogs(); loadAnnounce(); loadChat(); loadBans(); startLogTimer(); }
   });
 })();
 </script>

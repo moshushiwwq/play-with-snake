@@ -71,6 +71,47 @@ class ReplayStore:
         except Exception:
             return 0
 
+    def list_meta(self, limit: int = 40) -> list[dict]:
+        """列出回放摘要（新的在前，供「服务器回放库」点播）。
+
+        Args:
+            limit: 最多返回条数。
+
+        Returns:
+            [{id, mode, players, date, duration, scores, mapName, diffName, uploaded}]。
+        """
+        out: list[dict] = []
+        try:
+            names = [n for n in os.listdir(self.dir) if n.endswith('.json')]
+        except Exception:
+            return out
+        items = []
+        for name in names:
+            p = os.path.join(self.dir, name)
+            try:
+                items.append((os.path.getmtime(p), name, p))
+            except Exception:
+                continue
+        items.sort(reverse=True)
+        for mtime, name, p in items[:max(1, int(limit))]:
+            data = load_json(p, None)
+            if not isinstance(data, dict):
+                continue
+            rec = data.get('rec') or {}
+            out.append({
+                'id': name[:-5],
+                'mode': rec.get('mode') or 'single',
+                'dims': rec.get('dims') or '2d',
+                'players': rec.get('players') or [],
+                'scores': rec.get('scores') or [],
+                'date': rec.get('date') or time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime)),
+                'duration': rec.get('duration') or 0,
+                'mapName': rec.get('mapName') or '',
+                'diffName': rec.get('diffName') or '',
+                'uploaded': bool(rec.get('uploaded')),
+            })
+        return out
+
     def _prune(self) -> None:
         """超出保留数量时删除最旧的回放文件。"""
         try:
